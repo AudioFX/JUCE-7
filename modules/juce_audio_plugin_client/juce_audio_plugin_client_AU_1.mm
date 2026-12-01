@@ -1107,7 +1107,24 @@ public:
           UInt32 offset = 0;
     };
 
-    std::vector<ParamChangeData> m_queuedParamChanges;
+    static std::vector<ParamChangeData> makeParamChangeStorage()
+    {
+        // Room up front so queueing a change does not normally allocate.
+        std::vector<ParamChangeData> storage;
+        storage.reserve (256);
+        return storage;
+    }
+
+    /* Changes with a sample offset, waiting for the next Render. The host
+     * may call SetParameter from any thread, and applying a change inside
+     * Render can make it call SetParameter again, so this is only touched
+     * under m_paramQueueLock and never while Render is walking it: Render
+     * moves the pending changes into m_renderParamChanges first. */
+    SpinLock m_paramQueueLock;
+    std::vector<ParamChangeData> m_queuedParamChanges = makeParamChangeStorage();
+
+    // Render thread only: the changes being applied during this Render.
+    std::vector<ParamChangeData> m_renderParamChanges = makeParamChangeStorage();
 
     ComponentResult SetParameter (AudioUnitParameterID inID,
                                   AudioUnitScope inScope,
@@ -1131,6 +1148,7 @@ public:
                 }
                 else
                 {
+                    const SpinLock::ScopedLockType lock (m_paramQueueLock);
                     m_queuedParamChanges.emplace_back(inID, value, inBufferOffsetInFrames);
                 }
 
@@ -1427,7 +1445,19 @@ public:
 
         ioActionFlags &= ~kAudioUnitRenderAction_OutputIsSilence;
 
-        std::sort(m_queuedParamChanges.begin(), m_queuedParamChanges.end(), [=](const ParamChangeData& l, const ParamChangeData& r){return l.offset > r.offset;});
+        // Take the pending changes for this Render. Anything queued from here
+        // on (another thread, or a host reacting to a change applied below)
+        // waits for the next one.
+        {
+            const SpinLock::ScopedLockType lock (m_paramQueueLock);
+            m_renderParamChanges.insert (m_renderParamChanges.end(),
+                                         m_queuedParamChanges.begin(),
+                                         m_queuedParamChanges.end());
+            m_queuedParamChanges.clear();
+        }
+
+        // Latest offset first, so the next change due is always at the back.
+        std::sort(m_renderParamChanges.begin(), m_renderParamChanges.end(), [=](const ParamChangeData& l, const ParamChangeData& r){return l.offset > r.offset;});
 
         const int numInputBuses  = AudioUnitHelpers::getBusCount (*juceFilter, true);
         const int numOutputBuses = AudioUnitHelpers::getBusCount (*juceFilter, false);
@@ -1478,22 +1508,54 @@ public:
             audioBuffer.clearUnusedChannels ((int) nFrames);
         }
 
-        int startSample = 0;
-        int samplesRemaining  = nFrames;
-        int samplesToProcess = samplesRemaining;
-        UInt32 updateOffset = -1;
-        while (samplesRemaining > 0)
+        /* The block is split at each queued change so a change takes effect
+         * at its own sample. Every length handed to processBlock is kept
+         * within 1..(what is left of the block): an offset behind the
+         * current position, or past the end of the block, must never turn
+         * into a zero, negative or oversized buffer (Sentry: vDSP_vadd
+         * running off the end of the buffer in processBlock, when the old
+         * unclamped `offset - startSample` went negative and was read back
+         * as a huge unsigned length). */
+        const int totalSamples = (int) nFrames;
+
+        // An offset at or past the end of the block is due at the end of it.
+        const auto dueAt = [totalSamples] (const ParamChangeData& change)
         {
-            if (!m_queuedParamChanges.empty())
+            return (int) jmin (change.offset, (UInt32) totalSamples);
+        };
+
+        // Applies, in turn, every change due at or before `position`.
+        const auto applyChangesUpTo = [&] (int position)
+        {
+            while (! m_renderParamChanges.empty() && dueAt (m_renderParamChanges.back()) <= position)
             {
-                auto& nextChange = m_queuedParamChanges.back();
-                samplesToProcess = std::min((int)nextChange.offset - startSample, samplesRemaining);
-                updateOffset = nextChange.offset;
-            }   
-            else
-            {
-                samplesToProcess = samplesRemaining;
+                // Copied and removed first: setValueNotifyingHost can lead
+                // back into SetParameter.
+                const auto change = m_renderParamChanges.back();
+                m_renderParamChanges.pop_back();
+
+                if (auto* param = getParameterForAUParameterID (change.id))
+                {
+                    Float32 value = change.newValue;
+
+                    if (! approximatelyEqual (value, param->getValue()))
+                    {
+                        inParameterChangedCallback = true;
+                        param->setValueNotifyingHost (value);
+                    }
+                }
             }
+        };
+
+        int startSample = 0;
+
+        while (startSample < totalSamples)
+        {
+            applyChangesUpTo (startSample);
+
+            const int nextChangeAt = m_renderParamChanges.empty() ? totalSamples
+                                                                  : dueAt (m_renderParamChanges.back());
+            const int samplesToProcess = jlimit (1, totalSamples - startSample, nextChangeAt - startSample);
 
             // update midi buffers
             {
@@ -1504,33 +1566,13 @@ public:
             }
 
             // process audio
-            processBlock (audioBuffer.getBuffer (samplesToProcess, startSample), midiEvents);
+            processBlock (audioBuffer.getBuffer ((UInt32) samplesToProcess, (UInt32) startSample), midiEvents);
 
-            samplesRemaining -= samplesToProcess;
             startSample += samplesToProcess;
-
-            if (!m_queuedParamChanges.empty())
-            {
-                  while (!m_queuedParamChanges.empty() && m_queuedParamChanges.back().offset == updateOffset)
-                  {
-                        const auto& change = m_queuedParamChanges.back();
-
-                         if (auto* param = getParameterForAUParameterID (change.id))
-                        {
-                            Float32 value = change.newValue;
-
-                            if (! approximatelyEqual (value, param->getValue()))
-                            {
-                                inParameterChangedCallback = true;
-                                param->setValueNotifyingHost (value);
-                            }
-
-                        }
-
-                        m_queuedParamChanges.pop_back();
-                  }
-            }
         }
+
+        // Changes due at the end of the block, or past it.
+        applyChangesUpTo (totalSamples);
 
 
 
