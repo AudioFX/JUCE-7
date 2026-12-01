@@ -1107,11 +1107,20 @@ public:
           UInt32 offset = 0;
     };
 
+    /* The most changes that can wait for one Render. The queue is bounded
+     * so that neither its memory nor the work Render does to drain it can
+     * grow without limit: a caller that sets parameters faster than Render
+     * applies them (measured: a thread calling SetParameter in a loop) built
+     * a backlog of millions of changes and a single Render then spent
+     * minutes applying it. Once the queue is full a change is applied at
+     * once instead, like one with no offset. */
+    static constexpr size_t maxQueuedParamChanges = 2048;
+
     static std::vector<ParamChangeData> makeParamChangeStorage()
     {
-        // Room up front so queueing a change does not normally allocate.
+        // All the room either vector ever needs, so neither allocates later.
         std::vector<ParamChangeData> storage;
-        storage.reserve (256);
+        storage.reserve (maxQueuedParamChanges);
         return storage;
     }
 
@@ -1138,18 +1147,27 @@ public:
             {
                 Float32 value = inValue / getMaximumParameterValue (param);
 
-                if (inBufferOffsetInFrames == 0)
+                bool queued = false;
+
+                if (inBufferOffsetInFrames != 0)
+                {
+                    const SpinLock::ScopedLockType lock (m_paramQueueLock);
+
+                    if (m_queuedParamChanges.size() < maxQueuedParamChanges)
+                    {
+                        m_queuedParamChanges.emplace_back(inID, value, inBufferOffsetInFrames);
+                        queued = true;
+                    }
+                }
+
+                // No offset, or no room left to keep one: apply it now.
+                if (! queued)
                 {
                     if (! approximatelyEqual (value, param->getValue()))
                     {
                         inParameterChangedCallback = true;
                         param->setValueNotifyingHost (value);
                     }
-                }
-                else
-                {
-                    const SpinLock::ScopedLockType lock (m_paramQueueLock);
-                    m_queuedParamChanges.emplace_back(inID, value, inBufferOffsetInFrames);
                 }
 
 
