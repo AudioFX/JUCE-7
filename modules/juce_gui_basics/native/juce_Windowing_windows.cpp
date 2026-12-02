@@ -1448,7 +1448,11 @@ public:
 
     void updateMonitor()
     {
-        monitor = getMonitorFromOutput (output);
+        // A thread without an output is driven by the fallback timer, so there
+        // is nothing to ask DXGI about. It stays with the monitor it was made
+        // for until its listeners move away.
+        if (output != nullptr)
+            monitor = getMonitorFromOutput (output);
     }
 
     HMONITOR getMonitor() const noexcept { return monitor; }
@@ -1491,10 +1495,20 @@ private:
     {
         while (! threadShouldExit())
         {
-            if (output->WaitForVBlank() == S_OK)
+            if (output != nullptr && output->WaitForVBlank() == S_OK)
+            {
                 triggerAsyncUpdate();
-            else
-                Thread::sleep (1);
+                continue;
+            }
+
+            // There is no vblank to wait for: either no DXGI output drives this
+            // monitor, or WaitForVBlank is failing (Wine returns E_NOTIMPL, and
+            // it can fail on Windows while a display is unavailable). Repaints
+            // are only flushed from onVBlank(), so without a tick the window
+            // would never be redrawn. Tick at a fixed rate instead, and try the
+            // real vblank again on the next pass.
+            wait (fallbackIntervalMs);
+            triggerAsyncUpdate();
         }
     }
 
@@ -1505,6 +1519,9 @@ private:
     }
 
     //==============================================================================
+    // Roughly 60 Hz, for when there is no vblank to follow.
+    static constexpr int fallbackIntervalMs = 16;
+
     ComSmartPtr<IDXGIOutput> output;
     HMONITOR monitor = nullptr;
     std::vector<std::reference_wrapper<VBlankListener>> listeners;
@@ -1564,7 +1581,10 @@ public:
             UINT i = 0;
             ComSmartPtr<IDXGIOutput> output;
 
-            while (adapter->EnumOutputs (i, output.resetAndGetPointerAddress()) != DXGI_ERROR_NOT_FOUND)
+            // Stop on any failure, not only DXGI_ERROR_NOT_FOUND: a failed call
+            // leaves no output to look at.
+            while (adapter->EnumOutputs (i, output.resetAndGetPointerAddress()) == S_OK
+                   && output != nullptr)
             {
                 if (getMonitorFromOutput (output) == monitor)
                 {
@@ -1575,6 +1595,11 @@ public:
                 ++i;
             }
         }
+
+        // DXGI has no output for this monitor (or no DXGI at all). The listener
+        // still needs ticks or its window is never repainted, so give it a
+        // thread that runs on the fallback timer.
+        threads.emplace_back (std::make_unique<VSyncThread> (nullptr, monitor, listener));
     }
 
     void removeListener (const VBlankListener& listener)
@@ -1590,16 +1615,22 @@ public:
 
         ComSmartPtr<IDXGIFactory> factory;
         JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE ("-Wlanguage-extension-token")
-        CreateDXGIFactory (__uuidof (IDXGIFactory), (void**)factory.resetAndGetPointerAddress());
+        const auto factoryResult = CreateDXGIFactory (__uuidof (IDXGIFactory), (void**)factory.resetAndGetPointerAddress());
         JUCE_END_IGNORE_WARNINGS_GCC_LIKE
 
-        UINT i = 0;
-        ComSmartPtr<IDXGIAdapter> adapter;
-
-        while (factory->EnumAdapters (i, adapter.resetAndGetPointerAddress()) != DXGI_ERROR_NOT_FOUND)
+        // The factory can fail to be created (seen with DXVK). That leaves no
+        // adapters, and updateDisplay() then hands out timer-driven threads.
+        if (SUCCEEDED (factoryResult) && factory != nullptr)
         {
-            adapters.push_back (adapter);
-            ++i;
+            UINT i = 0;
+            ComSmartPtr<IDXGIAdapter> adapter;
+
+            while (factory->EnumAdapters (i, adapter.resetAndGetPointerAddress()) == S_OK
+                   && adapter != nullptr)
+            {
+                adapters.push_back (adapter);
+                ++i;
+            }
         }
 
         for (auto& thread : threads)
